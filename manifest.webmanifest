@@ -1,0 +1,1 @@
+{"name":"Scan papier","short_name":"Scan papier","description":"Transformer un papier en PDF propre","lang":"fr","start_url":"./","scope":"./","display":"standalone","background_color":"#ffd91f","theme_color":"#ffd91f","icons":[{"src":"icon-192.png","sizes":"192x192","type":"image/png"},{"src":"icon-512.png","sizes":"512x512","type":"image/png"}]}

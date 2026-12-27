@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Scan papier</title>
+<meta name="claude:search" content="Application de scan pour téléphone, en français. On photographie ou on filme un papier, la feuille est détectée, redressée et nettoyée, puis on la corrige, on l'annote ou on la signe avant d'en faire un PDF. En-tête jaune vif, liste de documents et gros bouton Scanner. Autres noms : scanner de documents, photo vers PDF, équivalent de CamScanner.">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Scan papier">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#ffd91f">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="app"></main>
+<div id="layer"></div>
+<div id="busy" role="status" hidden><div><i></i><p id="busyText"></p></div></div>
+<div id="toast" role="status"></div>
+<input id="inPhoto" type="file" accept="image/*" capture="environment" hidden aria-label="Prendre une photo">
+<input id="inVideo" type="file" accept="video/*" capture="environment" hidden aria-label="Filmer">
+<input id="inFiles" type="file" accept="image/*,video/*" multiple hidden aria-label="Choisir des photos ou une vidéo">
+<script src="scan.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
