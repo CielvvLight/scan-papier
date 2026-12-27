@@ -3,6 +3,7 @@
 {
 const $ = id => document.getElementById(id), app = $('app'), layer = $('layer');
 const framed = self !== top;                       // affiché dans une autre page (aperçu)
+const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 const LONG = 2400, PREVIEW = 1300;
 const ICON = {
   cam: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.6"/>', vid: '<path d="M3 6h12v12H3zM15 10l6-3v10l-6-3"/>', img: '<path d="M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4"/><circle cx="15.5" cy="9" r="1.2"/>',
@@ -221,7 +222,8 @@ function rename(d) {
 async function shareSheet(d, pages) {
   let q = 'net', size = pref('size') || 'a4', file, run = 0;
   const name = (d.name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-').replace(/^\.+/, '').trim() || 'Scan') + '.pdf';
-  const info = h('p.note', { role: 'status' }), go = btn('go', 'share', 'Partager', act, { disabled: true }), save = btn('alt', 'down', 'Enregistrer', keep, { disabled: true });
+  const info = h('p.note', { role: 'status' }), go = btn('go', 'share', ios ? 'Envoyer ou enregistrer' : 'Partager', act, { disabled: true }), save = btn('alt', 'down', 'Enregistrer', keep, { disabled: true });
+  const hint = h('p.note', { hidden: true }, 'Choisissez ensuite WhatsApp, Mail… ou « Enregistrer dans Fichiers » pour garder le PDF sur l’iPhone.');
   const canShare = () => !framed && navigator.canShare?.({ files: [file] });
   async function build() {
     const me = ++run; go.disabled = save.disabled = true; info.textContent = 'Création du PDF…';
@@ -235,10 +237,12 @@ async function shareSheet(d, pages) {
       }
       file = new File([Scan.pdf(list, d.name, size)], name, { type: 'application/pdf' });
       const ko = file.size / 1024; info.textContent = `${name}, ${plural(pages.length)}, ${ko < 1000 ? Math.max(1, Math.round(ko)) + ' Ko' : (ko / 1024).toFixed(1).replace('.', ',') + ' Mo'}`;
-      go.hidden = !canShare(); save.className = go.hidden ? 'go' : 'alt'; go.disabled = save.disabled = false;
+      go.hidden = !canShare(); save.className = go.hidden ? 'go' : 'alt';
+      // Sur iPhone, un téléchargement s'ouvre dans une mini-page dont le partage envoie un lien : seul le partage du fichier est proposé
+      save.hidden = ios && !go.hidden; hint.hidden = !save.hidden; go.disabled = save.disabled = false;
     } catch (e) { console.error(e); info.textContent = 'Le PDF n’a pas pu être créé.'; }
   }
-  async function act() { try { await navigator.share({ files: [file] }); } catch (e) { if (e.name !== 'AbortError') toast('Partage impossible ici. Utilisez Enregistrer.'); } }
+  async function act() { try { await navigator.share({ files: [file] }); } catch (e) { if (e.name !== 'AbortError') { toast('Le partage n’a pas abouti. Réessayez.'); save.hidden = false; }; } }
   async function keep() {
     if (framed) {
       const dl = await Promise.race([Promise.resolve(self.claude?.use?.('downloads')).catch(() => null), new Promise(r => setTimeout(r, 8000, null))]);
@@ -249,7 +253,7 @@ async function shareSheet(d, pages) {
     const u = URL.createObjectURL(file); const a = h('a', { href: u, download: name, hidden: true }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 60000);
   }
   sheet('Votre PDF', h('label', {}, 'Qualité'), seg([['net', 'Nette'], ['leger', 'Légère, pour e-mail']], q, v => { q = v; build(); }),
-    h('label', {}, 'Format des pages'), seg([['a4', 'A4'], ['image', 'Taille du papier']], size, v => { size = v; pref('size', v); build(); }), info, h('.acts', {}, save, go));
+    h('label', {}, 'Format des pages'), seg([['a4', 'A4'], ['image', 'Taille du papier']], size, v => { size = v; pref('size', v); build(); }), info, hint, h('.acts', {}, save, go));
   build();
 }
 
@@ -381,6 +385,10 @@ async function editView(d, p0) {
   paint();
 }
 
-if (!framed && 'serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+if (!framed && 'serviceWorker' in navigator) {
+  const had = navigator.serviceWorker.controller; // une nouvelle version vient d'être installée
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (!had) return; app.querySelector('.hero') && !layer.children.length && $('busy').hidden ? location.reload() : toast('Mise à jour prête. Elle s’appliquera à la prochaine ouverture.'); });
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
 home();
 }
