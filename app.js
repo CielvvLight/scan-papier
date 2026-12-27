@@ -4,7 +4,7 @@
 const $ = id => document.getElementById(id), app = $('app'), layer = $('layer');
 const framed = self !== top;                       // affiché dans une autre page (aperçu)
 const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
-const LONG = 2400, PREVIEW = 1300;
+const LONG = 2400, PREVIEW = 1300, VERSION = 3;
 const ICON = {
   cam: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.6"/>', vid: '<path d="M3 6h12v12H3zM15 10l6-3v10l-6-3"/>', img: '<path d="M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4"/><circle cx="15.5" cy="9" r="1.2"/>',
   back: '<path d="M15 5l-7 7 7 7"/>', left: '<path d="M14 6l-6 6 6 6"/>', right: '<path d="M10 6l6 6-6 6"/>', share: '<path d="M12 15V3M8 7l4-4 4 4M6 11H5v10h14V11h-1"/>', more: '<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/>',
@@ -48,6 +48,33 @@ const put = async (s, v) => { await tx(s, 'readwrite', o => o.put(v)); if (!awai
 const get = async (s, id) => await open() ? tx(s, 'readonly', o => o.get(id)) : mem[s].get(id);
 const all = async s => await open() ? tx(s, 'readonly', o => o.getAll()) : [...mem[s].values()];
 const del = async (s, id) => { await tx(s, 'readwrite', o => o.delete(id)); mem[s].delete(id); };
+/* Pages : les images sont gardées en octets, à part de la fiche. Safari peut rendre
+   illisible un Blob relu de la base dès que sa fiche est réécrite. */
+async function putMany(list) { await tx('pages', 'readwrite', o => { let q; for (const v of list) q = o.put(v); return q; }); if (!await open()) list.forEach(v => mem.pages.set(v.id, v)); }
+const jpg = b => new Blob([b], { type: 'image/jpeg' });
+async function savePage(p, { src, out, thumb } = {}) {
+  const { src: _s, out: _o, thumb: _t, ...card } = p, list = [];
+  if (src) list.push({ id: p.id + ':src', b: await src.arrayBuffer() });
+  if (out) list.push({ id: p.id + ':out', b: await out.arrayBuffer() });
+  if (thumb) p.thumbBuf = await thumb.arrayBuffer();
+  await putMany([...list, { ...card, thumbBuf: p.thumbBuf }]);
+}
+async function loadPage(id) {
+  const p = await get('pages', id); if (!p) return null;
+  if (p.src) { // ancien format : conversion à la première lecture
+    try { await savePage(p, { src: p.src, out: p.out, thumb: p.thumb }); } catch (e) { console.error(e); return p; }
+    delete p.src; delete p.out;
+  }
+  if (p.thumbBuf) p.thumb = jpg(p.thumbBuf);
+  return p;
+}
+async function pic(p, k) { // k : 'src' (photo d'origine) ou 'out' (page nettoyée)
+  if (p[k]) return p[k];
+  const r = await get('pages', p.id + ':' + k); if (!r) throw fail('Image introuvable pour cette page.');
+  return jpg(r.b);
+}
+const dropPage = async id => { for (const k of ['', ':src', ':out']) await del('pages', id + k); };
+const free = (...l) => l.forEach(c => { if (c) c.width = c.height = 0; }); // Safari limite la mémoire des images
 const pref = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem('sp-' + k)); localStorage.setItem('sp-' + k, JSON.stringify(v)); } catch { return null; } };
 
 let urls = []; const urlOf = b => { const u = URL.createObjectURL(b); urls.push(u); return u; };
@@ -68,7 +95,7 @@ function confirmBox(title, text, yes, fn) {
 const toBlob = (c, q = .88) => new Promise((res, rej) => c.toBlob(b => b ? res(b) : rej(Error('jpeg')), 'image/jpeg', q));
 async function toCanvas(blob, long = 3200) {
   const u = URL.createObjectURL(blob), im = new Image();
-  try { im.src = u; await im.decode(); const k = Math.min(1, long / Math.max(im.naturalWidth, im.naturalHeight)), c = Scan.mk(im.naturalWidth * k, im.naturalHeight * k); const x = Scan.ctx2(c); x.imageSmoothingQuality = 'high'; x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(im, 0, 0, c.width, c.height); return c; }
+  try { im.src = u; await im.decode().catch(() => im.complete && im.naturalWidth ? 0 : new Promise((y, n) => { im.onload = y; im.onerror = n; im.src = u; })); const k = Math.min(1, long / Math.max(im.naturalWidth, im.naturalHeight)), c = Scan.mk(im.naturalWidth * k, im.naturalHeight * k); const x = Scan.ctx2(c); x.imageSmoothingQuality = 'high'; x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(im, 0, 0, c.width, c.height); return c; }
   catch { throw fail('Cette image ne peut pas être lue.'); }
   finally { URL.revokeObjectURL(u); }
 }
@@ -111,12 +138,13 @@ function moveMarks(marks, map, swap) {
     const [x, y] = map([m.x, m.y]); return { ...m, x, y };
   });
 }
-const flat = (src, p, long) => Scan.rotate(Scan.warp(src, p.quad, long), p.rot);
-async function finish(p, base) { // calcule l'image finale de la page
-  base ??= flat(await toCanvas(p.src), p, LONG);
-  const c = Scan.filter(base, p.filter, p.light, p.contrast); drawMarks(c, p.marks);
-  p.out = await toBlob(c); p.w = c.width; p.h = c.height; p.thumb = await toBlob(Scan.resize(c, 520), .8);
-  await put('pages', p);
+const flat = (src, p, long) => { const w = Scan.warp(src, p.quad, long), o = Scan.rotate(w, p.rot); if (o !== w) free(w); return o; };
+async function finish(p) { // calcule l'image finale de la page
+  const s = await toCanvas(await pic(p, 'src')), base = flat(s, p, LONG); free(s);
+  const c = Scan.filter(base, p.filter, p.light, p.contrast); free(base); drawMarks(c, p.marks);
+  const out = await toBlob(c), sm = Scan.resize(c, 520), thumb = await toBlob(sm, .8);
+  p.w = c.width; p.h = c.height; free(c, sm);
+  await savePage(p, { src: p.src, out, thumb }); delete p.src; delete p.out; p.thumb = thumb;
 }
 async function newPage(canvas) {
   const d = Scan.detect(canvas);
@@ -148,7 +176,7 @@ async function addPages(pages) {
 async function fromCanvases(list) {
   const d = await busy('Préparation…', async say => {
     const out = [];
-    for (let i = 0; i < list.length; i++) { if (list.length > 1) say(`Page ${i + 1} sur ${list.length}…`); await new Promise(r => setTimeout(r, 20)); const c = typeof list[i] === 'function' ? await list[i]() : list[i], p = await newPage(c); await finish(p); out.push(p); }
+    for (let i = 0; i < list.length; i++) { if (list.length > 1) say(`Page ${i + 1} sur ${list.length}…`); await new Promise(r => setTimeout(r, 20)); const c = typeof list[i] === 'function' ? await list[i]() : list[i], p = await newPage(c); free(c); await finish(p); out.push(p); }
     return addPages(out);
   });
   if (d) docView(d.id);
@@ -157,7 +185,7 @@ async function take(files, oneShot) {
   const vids = files.filter(f => f.type.startsWith('video/')), pics = files.filter(f => !f.type.startsWith('video/'));
   if (oneShot && pics.length === 1) { // photo directe : on montre le cadrage
     const p = await busy('Recherche de la feuille…', async () => newPage(await toCanvas(pics[0])));
-    if (p) cropView(p, { fresh: true, back: () => target ? docView(target.id) : home(), done: async () => { const d = await busy('Nettoyage de la page…', async () => { await finish(p); return addPages([p]); }); if (d) docView(d.id); } });
+    if (p) cropView(p, { fresh: true, back: () => target ? docView(target.id) : home(), done: async () => { const d = await busy('Nettoyage de la page…', async () => { await finish(p); return addPages([p]); }); if (!d) return false; docView(d.id); } });
     return;
   }
   let shots = [];
@@ -179,7 +207,7 @@ for (const id of ['inPhoto', 'inVideo', 'inFiles']) $(id).addEventListener('chan
 /* ---------- Accueil ---------- */
 const ART = `<svg viewBox="0 0 250 250" aria-hidden="true"><path d="M58 40l118-14 20 172-118 14z" fill="#d9ac00"/><path d="M48 32h96l34 34v142H48z" fill="#fff"/><path d="M144 32v34h34z" fill="#cfcab6"/><g stroke="#17150c" stroke-width="7" stroke-linecap="round"><path d="M68 62h48"/><path d="M68 88h88M68 108h88M68 128h62" stroke="#b9b39c" stroke-width="5"/></g><path d="M70 178c12-2 16-28 24-26s-8 26 2 25 10-14 16-12 2 11 16 8" fill="none" stroke="#2446d8" stroke-width="4.5" stroke-linecap="round"/><g fill="none" stroke="#17150c" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 46V12h34M194 12h34v34M228 196v34h-34M56 230H22v-34"/></g></svg>`;
 async function home() {
-  const docs = (await all('docs')).sort((a, b) => b.updated - a.updated), thumbs = await Promise.all(docs.map(d => d.pages[0] ? get('pages', d.pages[0]) : null));
+  const docs = (await all('docs')).sort((a, b) => b.updated - a.updated), thumbs = await Promise.all(docs.map(d => d.pages[0] ? loadPage(d.pages[0]) : null));
   const scan = h('.dock', {}, btn('go', 'cam', 'Scanner', () => capture(null)));
   if (!docs.length) { const e = h('.empty', {}); e.innerHTML = ART; e.append(h('h2', {}, 'Scannez votre premier papier'), h('p', {}, 'Une photo suffit. La feuille est recadrée, redressée et blanchie, puis devient un PDF.')); show(h('header.hero', {}, h('.wrap', {}, h('h1', {}, 'Scan papier'))), installTip(true) || '', e, scan); return; }
   const norm = s => s.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '');
@@ -187,7 +215,7 @@ async function home() {
   rows.forEach((r, i) => { const d = docs[i], t = thumbs[i]?.thumb; r.append(t ? h('img', { src: urlOf(t), alt: '' }) : h('span.ph', {}), h('div', {}, h('b', {}, d.name), h('small', {}, `${day(d.updated)}, ${plural(d.pages.length)}`)), ic('right')); });
   const none = h('p.note', { hidden: true }, 'Aucun document ne porte ce nom.');
   const find = h('.find', {}, ic('find'), h('input', { id: 'find', type: 'search', placeholder: 'Rechercher', 'aria-label': 'Rechercher un document', oninput: e => { let n = 0; rows.forEach((r, i) => { r.hidden = !norm(docs[i].name).includes(norm(e.target.value)); n += !r.hidden; }); none.hidden = n > 0; } }));
-  show(h('header.hero', {}, h('.wrap', {}, h('h1', {}, 'Scan papier'), find)), h('.body', {}, h('.wrap', {}, installTip() || '', rows, none)), scan);
+  show(h('header.hero', {}, h('.wrap', {}, h('h1', {}, 'Scan papier'), find)), h('.body', {}, h('.wrap', {}, installTip() || '', rows, none, h('p.note', { style: 'text-align:center;margin:22px 0' }, 'Version ' + VERSION))), scan);
 }
 function installTip(wrap) {
   const alone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
@@ -199,11 +227,11 @@ function installTip(wrap) {
 /* ---------- Un document ---------- */
 async function docView(id) {
   const d = await get('docs', id); if (!d) return home(); target = d;
-  const pages = (await Promise.all(d.pages.map(p => get('pages', p)))).filter(Boolean);
+  const pages = (await Promise.all(d.pages.map(loadPage))).filter(Boolean);
   const move = async (i, k) => { const [p] = d.pages.splice(i, 1); d.pages.splice(i + k, 0, p); d.updated = Date.now(); await put('docs', d); const y = app.querySelector('.body').scrollTop; await docView(id); app.querySelector('.body').scrollTop = y; };
   show(h('header.bar', {}, iconBtn('back', 'Mes documents', home), h('button.t', { type: 'button', onclick: () => rename(d) }, d.name), iconBtn('more', 'Autres actions', () => {
       const close = sheet(d.name, h('button.opt', { type: 'button', onclick: () => { close(); rename(d); } }, ic('name'), 'Renommer'),
-        h('button.opt.danger', { type: 'button', onclick: () => { close(); confirmBox('Supprimer ce document ?', `« ${d.name} » et ses pages seront effacés de ce téléphone. Les PDF déjà partagés ne changent pas.`, 'Supprimer', async () => { await del('docs', d.id); for (const p of d.pages) await del('pages', p); home(); }); } }, ic('bin'), 'Supprimer le document'), btn('cancel', null, 'Annuler', () => close()));
+        h('button.opt.danger', { type: 'button', onclick: () => { close(); confirmBox('Supprimer ce document ?', `« ${d.name} » et ses pages seront effacés de ce téléphone. Les PDF déjà partagés ne changent pas.`, 'Supprimer', async () => { await del('docs', d.id); for (const p of d.pages) await dropPage(p); home(); }); } }, ic('bin'), 'Supprimer le document'), btn('cancel', null, 'Annuler', () => close()));
     })),
     h('.body', {}, h('.wrap', {}, h('.pages', {}, pages.map((p, i) => h('.pg', {},
       h('button.im', { type: 'button', 'aria-label': `Modifier la page ${i + 1}`, onclick: () => editView(d, p) }, h('img', { src: urlOf(p.thumb), alt: '' })),
@@ -230,8 +258,8 @@ async function shareSheet(d, pages) {
     try {
       const list = [];
       for (const p of pages) {
-        let b = p.out, w = p.w, hh = p.h;
-        if (q === 'leger') { const c = await toCanvas(b, 1500); b = await toBlob(c, .55); w = c.width; hh = c.height; }
+        let b = await pic(p, 'out'), w = p.w, hh = p.h;
+        if (q === 'leger') { const c = await toCanvas(b, 1500); b = await toBlob(c, .55); w = c.width; hh = c.height; free(c); }
         list.push({ jpeg: new Uint8Array(await b.arrayBuffer()), w, h: hh });
         if (me !== run) return;
       }
@@ -274,7 +302,8 @@ function stageOf(canvas, on, pad = 18) {
 
 /* ---------- Recadrage ---------- */
 async function cropView(p, { fresh, back, done }) {
-  const src = await toCanvas(p.src, 1600), old = p.quad.map(a => [...a]); let q = p.quad.map(a => [...a]), drag = null, W = 1, H = 1;
+  const src = await busy('Ouverture…', async () => toCanvas(await pic(p, 'src'), 1600)); if (!src) return back();
+  const old = p.quad.map(a => [...a]); let q = p.quad.map(a => [...a]), drag = null, W = 1, H = 1;
   const view = Scan.rotate(src, p.rot); // affiché dans le sens choisi
   let v = q.map(a => turn(a, p.rot));
   const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg'); svg.setAttribute('class', 'q');
@@ -302,12 +331,12 @@ async function cropView(p, { fresh, back, done }) {
   S.z.append(svg); S.st.append(loupe);
   const set = n => { v = n.map(a => turn(a, p.rot)); draw(); };
   const ok = async () => {
-    q = v.map(a => turn(a, -p.rot));
+    q = v.map(a => turn(a, -p.rot)); const was = [p.marks, p.quad];
     if (p.marks.length) { // les annotations restent sur le même endroit du papier
       const A = Scan.homography(old), B = Scan.invert(Scan.homography(q)), r = p.rot;
       p.marks = moveMarks(p.marks, a => turn(Scan.apply(B, ...Scan.apply(A, ...turn(a, -r))), r));
     }
-    p.quad = q; await done();
+    p.quad = q; if (await done() === false) [p.marks, p.quad] = was; // échec : on peut réessayer ou revenir
   };
   show(h('header.bar', {}, fresh ? iconBtn('x', 'Abandonner cette photo', back) : iconBtn('back', 'Retour', back), h('.t', {}, 'Cadrer la feuille'), btn('', 'ok', 'OK', ok)), S.st,
     h('.tools', {}, h('.sub', {}, h('p', {}, fresh && !p.found ? 'Feuille non repérée. Placez les coins vous-même.' : 'Faites glisser les coins si besoin.')),
@@ -317,11 +346,11 @@ async function cropView(p, { fresh, back, done }) {
 /* ---------- Corriger une page ---------- */
 async function editView(d, p0) {
   const p = { ...p0, marks: p0.marks.map(m => ({ ...m })) };
-  let base = await busy('Ouverture…', async () => flat(await toCanvas(p.src, 2000), p, PREVIEW)); if (!base) return;
+  let base = await busy('Ouverture…', async () => { const s = await toCanvas(await pic(p, 'src'), 2000), f = flat(s, p, PREVIEW); free(s); return f; }); if (!base) return docView(d.id);
   let clean = Scan.filter(base, p.filter, p.light, p.contrast), tool = 'fil', sel = null, live = null, grab = null, dirty = false, color = '#17150c', past = [];
   const cv = Scan.mk(clean.width, clean.height), snap = () => { past.push(JSON.stringify([p.marks, p.rot, p.filter, p.light, p.contrast])); if (past.length > 60) past.shift(); dirty = true; bUndo.disabled = false; };
   const paint = () => { if (cv.width !== clean.width || cv.height !== clean.height) { cv.width = clean.width; cv.height = clean.height; S.fit(); } cv.getContext('2d').drawImage(clean, 0, 0); drawMarks(cv, live ? [...p.marks, live] : p.marks, sel); };
-  let raf; const refilter = () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => { clean = Scan.filter(base, p.filter, p.light, p.contrast); paint(); }); };
+  let raf; const refilter = () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => { free(clean); clean = Scan.filter(base, p.filter, p.light, p.contrast); paint(); }); };
   const near = a => { const x = cv.getContext('2d'), X = a[0] * cv.width, Y = a[1] * cv.height, g = Math.min(cv.width, cv.height) * .03; return [...p.marks].reverse().find(m => { if (m.t !== 'text' && m.t !== 'sign') return; const b = extent(x, m, cv.width, cv.height); return X > b.x - g && Y > b.y - g && X < b.x + b.w + g && Y < b.y + b.h + g; }); };
   const paper = a => { const s = 5, X = Scan.clamp(a[0] * clean.width - 2, 0, clean.width - s), Y = Scan.clamp(a[1] * clean.height - 2, 0, clean.height - s), D = Scan.ctx2(clean).getImageData(X, Y, s, s).data; let b = [255, 255, 255], l = -1; for (let i = 0; i < D.length; i += 4) { const v = D[i] + D[i + 1] + D[i + 2]; if (v > l) { l = v; b = [D[i], D[i + 1], D[i + 2]]; } } return `rgb(${b})`; };
   const S = stageOf(cv, {
@@ -373,14 +402,14 @@ async function editView(d, p0) {
     else if (tool === 'pen') sub = h('.sub', {}, h('p', {}, 'Dessinez avec un doigt, zoomez avec deux.'), colors());
     else sub = h('.sub', {}, h('p', {}, { hide: 'Tracez un cadre sur ce qui doit disparaître.', hi: 'Passez le doigt sur le texte à surligner.', txt: 'Touchez l’endroit où écrire.', sign: 'Touchez Signer pour ajouter une signature.' }[tool]));
     box.replaceChildren(h('div', {}, sub, h('.strip', {},
-      btn('', 'crop', 'Cadrer', () => leave(() => cropView(p, { back: () => editView(d, p), done: async () => { await busy('Nettoyage de la page…', () => finish(p)); editView(d, p); } }))),
+      btn('', 'crop', 'Cadrer', () => leave(() => cropView(p, { back: () => editView(d, p), done: async () => { if (!await busy('Nettoyage de la page…', async () => { await finish(p); return true; })) return false; editView(d, p); } }))),
       btn('', 'rot', 'Pivoter', () => { snap(); p.rot = (p.rot + 1) % 4; p.marks = moveMarks(p.marks, a => turn(a, 1)); base = Scan.rotate(base, 1); clean = Scan.rotate(clean, 1); sel = null; tools(); paint(); }),
       pick('fil', 'fil', 'Filtre'), pick('sun', 'sun', 'Réglages')), h('.strip', {}, pick('txt', 'txt', 'Texte'), pick('pen', 'pen', 'Stylo'), pick('hi', 'hi', 'Surligner'), pick('hide', 'hide', 'Effacer'), pick('sign', 'sign', 'Signer', signBox))));
   }
-  const leave = async next => { if (dirty) { const ok = await busy('Enregistrement…', async () => { await finish(p); d.updated = Date.now(); await put('docs', d); return true; }); if (!ok) return; } next(); };
+  const leave = async next => { if (dirty) { const ok = await busy('Enregistrement…', async () => { await finish(p); d.updated = Date.now(); await put('docs', d); return true; }); if (!ok) return confirmBox('Modifications non enregistrées', 'Vous pouvez réessayer, ou quitter la page sans garder les derniers changements.', 'Quitter sans garder', () => docView(d.id)); } cancelAnimationFrame(raf); free(base, clean); next(); };
   tools();
   show(h('header.bar', {}, iconBtn('back', 'Retour au document', () => leave(() => docView(d.id))), h('.t', {}, 'Page ' + (d.pages.indexOf(p.id) + 1)), bUndo,
-    iconBtn('bin', 'Supprimer la page', () => confirmBox('Supprimer cette page ?', 'La page sera effacée de ce document.', 'Supprimer', async () => { d.pages = d.pages.filter(x => x !== p.id); d.updated = Date.now(); await put('docs', d); await del('pages', p.id); docView(d.id); })),
+    iconBtn('bin', 'Supprimer la page', () => confirmBox('Supprimer cette page ?', 'La page sera effacée de ce document.', 'Supprimer', async () => { d.pages = d.pages.filter(x => x !== p.id); d.updated = Date.now(); await put('docs', d); await dropPage(p.id); docView(d.id); })),
     btn('', 'ok', 'OK', () => leave(() => docView(d.id)))), S.st, box);
   paint();
 }
