@@ -185,6 +185,9 @@ const Scan = (() => {
     return true;
   }
 
+  // Cadre exploitable : convexe, non retourné et pas minuscule
+  const usable = q => convex(q) && q.reduce((s, p, i) => { const n = q[(i + 1) % 4]; return s + p[0] * n[1] - n[0] * p[1]; }, 0) / 2 > .004;
+
   /* ---------- Redressement ---------- */
   function homography(q) { // carré unité -> quadrilatère
     const [p0, p1, p2, p3] = q;
@@ -309,20 +312,24 @@ const Scan = (() => {
   async function videoFrames(file, onProgress) {
     const v = document.createElement('video'), url = URL.createObjectURL(file);
     v.muted = true; v.playsInline = true; v.preload = 'auto'; v.src = url;
+    v.style.cssText = 'position:fixed;width:2px;height:2px;opacity:0;pointer-events:none'; document.body.append(v);
     const wait = (ev, ms) => new Promise((res, rej) => { const t = setTimeout(() => { off(); rej(Error('délai')); }, ms);
       const y = () => { off(); res(); }, n = () => { off(); rej(Error('vidéo illisible')); };
       const off = () => { clearTimeout(t); v.removeEventListener(ev, y); v.removeEventListener('error', n); };
       v.addEventListener(ev, y); v.addEventListener('error', n); });
     try {
-      if (v.readyState < 2) await wait('loadeddata', 20000);
-      try { await v.play(); v.pause(); } catch {}
+      // En mode économie d'énergie, iOS ne charge que la durée et refuse la lecture : se déplacer dans la vidéo suffit alors
+      if (v.readyState < 1) { const p = wait('loadedmetadata', 20000); v.load(); await p; }
+      try { await Promise.race([v.play(), new Promise(r => setTimeout(r, 1500))]); } catch {}
+      v.pause();
       let dur = v.duration;
       if (!isFinite(dur)) { const p = wait('seeked', 8000); v.currentTime = 1e6; await p.catch(() => {}); dur = v.currentTime || 1; }
       const seek = async t => { if (Math.abs(v.currentTime - t) < .001) return; const p = wait('seeked', 8000); v.currentTime = t; await p; };
+      let missed = 0;
       const n = clamp(Math.round(dur / .3), 3, 150), sm = [], c = mk(200, 200 * v.videoHeight / v.videoWidth), x = ctx2(c);
       for (let i = 0; i < n; i++) {
         const t = dur * (i + .5) / n;
-        await seek(t);
+        try { await seek(t); } catch (e) { if (++missed > 3) throw e; continue; }
         x.drawImage(v, 0, 0, c.width, c.height);
         const d = x.getImageData(0, 0, c.width, c.height).data, w = c.width, h = c.height, g = new Float32Array(w * h);
         for (let k = 0; k < g.length; k++) g[k] = d[k * 4] * .3 + d[k * 4 + 1] * .59 + d[k * 4 + 2] * .11;
@@ -331,10 +338,11 @@ const Scan = (() => {
         sm.push({ t, g, sharp });
         onProgress?.((i + 1) / n);
       }
+      if (!sm.length) throw Error('vidéo vide');
       const diff = (a, b) => { let s = 0; for (let k = 0; k < a.g.length; k += 2) s += Math.abs(a.g[k] - b.g[k]); return s / (a.g.length / 2); };
-      const mv = sm.map((s, i) => i ? diff(s, sm[i - 1]) : 0), calm = [...mv.slice(1)].sort((a, b) => a - b)[Math.floor((n - 1) * .4)];
+      const mv = sm.map((s, i) => i ? diff(s, sm[i - 1]) : 0), calm = [...mv.slice(1)].sort((a, b) => a - b)[Math.floor((sm.length - 1) * .4)] || 0;
       const lim = Math.max(5, calm * 2.2), runs = [[sm[0]]];
-      for (let i = 1; i < n; i++) mv[i] > lim ? runs.push([sm[i]]) : runs[runs.length - 1].push(sm[i]);
+      for (let i = 1; i < sm.length; i++) mv[i] > lim ? runs.push([sm[i]]) : runs[runs.length - 1].push(sm[i]);
       let picks = runs.filter(r => r.length > 1).map(r => r.reduce((a, b) => b.sharp > a.sharp ? b : a));
       if (!picks.length) picks = [sm.reduce((a, b) => b.sharp > a.sharp ? b : a)];
       const uniq = [];
@@ -343,10 +351,11 @@ const Scan = (() => {
       for (const p of uniq.sort((a, b) => a.t - b.t).slice(0, 30)) {
         await seek(p.t);
         const f = mk(v.videoWidth, v.videoHeight); ctx2(f).drawImage(v, 0, 0);
-        res.push(f);
+        const blob = await new Promise((y, no) => f.toBlob(b => b ? y(b) : no(Error('jpeg')), 'image/jpeg', .93));
+        res.push({ blob, thumb: resize(f, 320) }); f.width = f.height = 0; // une image pleine taille à la fois
       }
       return res;
-    } finally { v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url); }
+    } finally { v.removeAttribute('src'); v.load(); v.remove(); URL.revokeObjectURL(url); }
   }
 
   /* ---------- PDF ---------- */
@@ -380,5 +389,5 @@ const Scan = (() => {
     return new Blob(parts, { type: 'application/pdf' });
   }
 
-  return { mk, ctx2, clamp, resize, detect, full, convex, homography, apply, invert, warp, rotate, filter, videoFrames, pdf };
+  return { mk, ctx2, clamp, resize, detect, full, convex, usable, homography, apply, invert, warp, rotate, filter, videoFrames, pdf };
 })();
